@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cat’s cradle</title>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#05060f;color:#e8f6ff;font-family:system-ui,sans-serif}
+  canvas{display:block}
+  #ui{position:fixed;left:0;right:0;bottom:24px;text-align:center;padding:0 16px}
+  #status{margin:0 0 12px;text-shadow:0 0 8px #000}
+  button{font:inherit;padding:12px 28px;border:1px solid #0ff;border-radius:99px;background:#05060f;color:#0ff;box-shadow:0 0 18px #0ff8;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="ui">
+  <p id="status">Hold up both hands to string the cradle.</p>
+  <button id="start">Start camera</button>
+</div>
+<script>
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const TIPS = [4, 8, 12, 16, 20];
+// [left finger, right finger]: five straight strings plus four crossings
+const PAIRS = [[0,0],[1,1],[2,2],[3,3],[4,4],[1,3],[3,1],[0,4],[4,0]];
+const COLORS = ['#00f6ff', '#ff2bd6', '#ffe600'];
+
+const video = document.createElement('video');
+video.muted = true;
+video.playsInline = true;
+
+const sides = [0, 1].map(() => ({ pts: null, seen: 0 }));
+const strings = PAIRS.map(() => ({ x: 0, y: 0, vx: 0, vy: 0, live: false }));
+let sprites, box = { x: 0, y: 0, w: 1, h: 1 };
+
+const say = t => document.getElementById('status').textContent = t;
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  pixelDensity(1);
+  // Pre-rendered glow dots are far cheaper than shadowBlur on 42 points
+  sprites = COLORS.map(c => {
+    const s = document.createElement('canvas');
+    s.width = s.height = 40;
+    const g = s.getContext('2d');
+    g.fillStyle = c; g.shadowColor = c; g.shadowBlur = 14;
+    g.beginPath(); g.arc(20, 20, 6, 0, TWO_PI); g.fill(); g.fill();
+    g.fillStyle = '#fff'; g.shadowBlur = 0;
+    g.beginPath(); g.arc(20, 20, 2.5, 0, TWO_PI); g.fill();
+    return s;
+  });
+}
+
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+
+document.getElementById('start').onclick = async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  try {
+    if (!window.Hands) throw new Error('Hand tracking didn’t load. Check your connection and reload.');
+    if (!navigator.mediaDevices) throw new Error('Open this page over https or localhost to use the camera.');
+    say('Starting camera and loading the hand model…');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+    });
+    await video.play();
+    const hands = new Hands({ locateFile: f => MP + f });
+    hands.setOptions({ maxNumHands: 2, modelComplexity: 0,
+      minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+    hands.onResults(onResults);
+    await hands.initialize();
+    btn.remove();
+    say('Hold up both hands to string the cradle.');
+    track(hands);
+  } catch (err) {
+    say(err.name === 'NotAllowedError'
+      ? 'Camera access is blocked. Allow it in your browser settings, then try again.'
+      : err.message);
+    btn.disabled = false;
+  }
+};
+
+// Inference runs separately from drawing, once per new video frame
+let lastFrame = -1;
+async function track(hands) {
+  if (video.currentTime !== lastFrame) {
+    lastFrame = video.currentTime;
+    try { await hands.send({ image: video }); }
+    catch (err) { say('Hand tracking stopped. Reload the page to restart.'); return; }
+  }
+  requestAnimationFrame(() => track(hands));
+}
+
+function onResults(res) {
+  // Mirror x, then order by screen position so "left" is what you see on the left
+  const found = (res.multiHandLandmarks || [])
+    .map(h => h.map(p => ({ x: 1 - p.x, y: p.y })))
+    .sort((a, b) => a[0].x - b[0].x);
+  found.forEach(pts => {
+    let i = found.length === 2 ? found.indexOf(pts) : (pts[0].x < 0.5 ? 0 : 1);
+    const s = sides[i];
+    s.pts = s.pts
+      ? pts.map((p, k) => ({ x: lerp(s.pts[k].x, p.x, 0.65), y: lerp(s.pts[k].y, p.y, 0.65) }))
+      : pts;
+    s.seen = performance.now();
+  });
+  if (found.length) say('');
+}
+
+const toScreen = p => ({ x: box.x + p.x * box.w, y: box.y + p.y * box.h });
+
+function draw() {
+  background(5, 6, 15);
+  const ctx = drawingContext;
+
+  if (video.videoWidth) {
+    const k = Math.max(width / video.videoWidth, height / video.videoHeight);
+    box.w = video.videoWidth * k;
+    box.h = video.videoHeight * k;
+    box.x = (width - box.w) / 2;
+    box.y = (height - box.h) / 2;
+    ctx.save();
+    ctx.translate(width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, width - box.x - box.w, box.y, box.w, box.h);
+    ctx.restore();
+    noStroke();
+    fill(5, 6, 25, 165); // dark tint so the neon reads
+    rect(0, 0, width, height);
+  }
+
+  const now = performance.now();
+  sides.forEach(s => { if (now - s.seen > 250) s.pts = null; });
+  const [L, R] = sides.map(s => s.pts && s.pts.map(toScreen));
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  const dt = Math.min(deltaTime / 16.67, 2);
+
+  PAIRS.forEach(([a, b], i) => {
+    const s = strings[i];
+    if (!L || !R) { s.live = false; return; }
+    drawString(ctx, s, L[TIPS[a]], R[TIPS[b]], i, dt, now);
+  });
+
+  [L, R].forEach(hand => hand && hand.forEach((p, k) => {
+    const tip = TIPS.indexOf(k);
+    const size = tip >= 0 ? 44 : 28;
+    ctx.drawImage(sprites[tip >= 0 ? tip % 3 : 0], p.x - size / 2, p.y - size / 2, size, size);
+  }));
+  ctx.restore();
+}
+
+function drawString(ctx, s, p, q, i, dt, now) {
+  const len = Math.hypot(q.x - p.x, q.y - p.y);
+  const stretch = constrain(len / (width * 0.75), 0, 1);
+
+  // The midpoint is a damped spring: it lags, overshoots and sags when slack
+  const tx = (p.x + q.x) / 2;
+  const ty = (p.y + q.y) / 2 + (1 - stretch) * 70;
+  if (!s.live) Object.assign(s, { x: tx, y: ty, vx: 0, vy: 0, live: true });
+  const stiffness = 0.08 + stretch * 0.14;
+  const damping = Math.pow(0.83, dt);
+  s.vx = (s.vx + (tx - s.x) * stiffness * dt) * damping;
+  s.vy = (s.vy + (ty - s.y) * stiffness * dt) * damping;
+  s.x += s.vx * dt;
+  s.y += s.vy * dt;
+
+  // Colors rotate as the hands move apart
+  const shift = Math.floor(stretch * 3) + i;
+  const c = n => COLORS[(shift + n) % 3];
+  const g = ctx.createLinearGradient(p.x, p.y, q.x + 0.01, q.y);
+  g.addColorStop(0, c(0));
+  g.addColorStop(0.5, c(1));
+  g.addColorStop(1, c(2));
+
+  const wobble = Math.sin(now / 90 + i) * (1 - stretch) * 3;
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y);
+  // Control point is doubled so the curve passes through the spring point
+  ctx.quadraticCurveTo(2 * s.x - (p.x + q.x) / 2, 2 * s.y - (p.y + q.y) / 2 + wobble, q.x, q.y);
+
+  ctx.strokeStyle = g;
+  ctx.lineWidth = lerp(6, 1.5, stretch); // thinner as it stretches
+  ctx.shadowColor = c(1);
+  ctx.shadowBlur = 16;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,255,255,.55)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+</script>
+</body>
+</html>
